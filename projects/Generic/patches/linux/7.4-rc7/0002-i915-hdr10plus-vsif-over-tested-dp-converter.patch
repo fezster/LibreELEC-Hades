@@ -1,0 +1,353 @@
+Subject: [PATCH] drm/i915: send HDR10+ over the tested DP converter route
+
+Expose HDR10PLUS_VSIF on external DisplayPort connectors and accept the blob
+only for the verified display version 9 SYNAq SST, HDR10+ v1, CTA VIC 93,
+PQ and BT.2020 RGB route. Pack the submitted payload into the VSC SDP while
+keeping AVI and static HDR metadata in their independent slots.
+
+Allow payload changes and removal as fastsets. Compare the packet state on
+readback and update AVI/VSC together so clearing HDR10+ restores normal VSC
+colour signaling.
+
+---
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -86,6 +86,7 @@
+ #include "intel_fifo_underrun.h"
+ #include "intel_hdcp.h"
+ #include "intel_hdmi.h"
++#include "intel_hdr10plus.h"
+ #include "intel_hotplug.h"
+ #include "intel_hotplug_irq.h"
+ #include "intel_dv_lab_policy.h"
+@@ -4276,7 +4277,7 @@
+ 	hsw_write_infoframe(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA, sdp, sizeof(sdp));
+ }
+ 
+-static bool intel_dp_hdr10plus_vsc_probe_allowed(struct intel_dp *intel_dp,
++static bool intel_dp_hdr10plus_converter_route(struct intel_dp *intel_dp,
+ 					       const struct intel_crtc_state *crtc_state,
+ 					       const struct drm_connector_state *conn_state)
+ {
+@@ -4284,7 +4285,7 @@
+ 	const struct drm_dp_dpcd_ident *id = &intel_dp->desc.ident;
+ 	static const u8 oui[] = { 0x90, 0xcc, 0x24 };
+ 
+-	return display->params.hdr10plus_vsc_probe && DISPLAY_VER(display) == 9 &&
++	return DISPLAY_VER(display) == 9 &&
+ 	       intel_crtc_has_type(crtc_state, INTEL_OUTPUT_DP) &&
+ 	       !intel_crtc_has_type(crtc_state, INTEL_OUTPUT_DP_MST) &&
+ 	       !memcmp(id->oui, oui, sizeof(oui)) &&
+@@ -4296,8 +4297,37 @@
+ 		 intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_VENDOR));
+ }
+ 
++/* The tested SST converter route has independent AVI, gamut and VSC packet slots. */
++static bool intel_dp_hdr10plus_route(struct intel_dp *intel_dp,
++				     const struct intel_crtc_state *crtc_state,
++				     const struct drm_connector_state *conn_state)
++{
++	const struct drm_display_mode *mode = &crtc_state->hw.adjusted_mode;
++	const struct drm_property_blob *blob = conn_state->hdr10plus_vsif;
++	const u8 *payload = blob ? blob->data : NULL;
++	static const u8 oui[] = { 0x90, 0xcc, 0x24 };
++
++	return payload && blob->length == DRM_HDR10PLUS_VSIF_SIZE &&
++	       intel_dp_hdr10plus_converter_route(intel_dp, crtc_state, conn_state) &&
++	       !memcmp(intel_dp->desc.ident.oui, oui, sizeof(oui)) &&
++	       !memcmp(intel_dp->desc.ident.device_id, "SYNAq",
++		       sizeof(intel_dp->desc.ident.device_id)) &&
++	       intel_dp->attached_connector->hdr10plus_sink &&
++	       intel_dp->attached_connector->hdr10plus_sink_version == 1 &&
++	       (payload[3] >> 6) == 1 &&
++	       (crtc_state->infoframes.enable &
++		intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)) &&
++	       conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB &&
++	       crtc_state->output_format == INTEL_OUTPUT_FORMAT_RGB &&
++	       crtc_state->sink_format == INTEL_OUTPUT_FORMAT_RGB &&
++	       crtc_state->pipe_bpp >= 30 && drm_match_cea_mode(mode) == 93 &&
++	       !(mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_3D_MASK)) &&
++	       !crtc_state->has_psr && !intel_crtc_has_type(crtc_state, INTEL_OUTPUT_DP_MST) &&
++	       !to_intel_digital_connector_state(conn_state)->dv_lab_standard;
++}
++
+ /* Deliver BT.2020 to the HDMI converter without taking the VSC packet buffer. */
+-static void intel_dp_hdr10plus_vsc_probe_avi(struct intel_dp *intel_dp,
++static void intel_dp_hdr10plus_bt2020_avi(struct intel_dp *intel_dp,
+ 					  struct intel_crtc_state *crtc_state,
+ 					  const struct drm_connector_state *conn_state)
+ {
+@@ -4306,7 +4336,9 @@
+ 	struct hdmi_avi_infoframe avi;
+ 	u8 vic = drm_match_cea_mode(mode);
+ 
+-	if (!intel_dp_hdr10plus_vsc_probe_allowed(intel_dp, crtc_state, conn_state) ||
++	if (!(intel_dp_hdr10plus_route(intel_dp, crtc_state, conn_state) ||
++	      (to_intel_display(intel_dp)->params.hdr10plus_vsc_probe &&
++	       intel_dp_hdr10plus_converter_route(intel_dp, crtc_state, conn_state))) ||
+ 	    !(crtc_state->infoframes.enable & vsc) || crtc_state->has_psr ||
+ 	    conn_state->colorspace != DRM_MODE_COLORIMETRY_BT2020_RGB ||
+ 	    crtc_state->output_format != INTEL_OUTPUT_FORMAT_RGB ||
+@@ -4601,7 +4633,23 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	intel_dp_hdr10plus_vsc_probe_avi(intel_dp, pipe_config, conn_state);
++	intel_dp_hdr10plus_bt2020_avi(intel_dp, pipe_config, conn_state);
++	memset(pipe_config->infoframes.hdr10plus, 0,
++	       sizeof(pipe_config->infoframes.hdr10plus));
++	if (conn_state->hdr10plus_vsif &&
++	    (!intel_dp_hdr10plus_route(intel_dp, pipe_config, conn_state) ||
++	     !(pipe_config->infoframes.enable &
++	       intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_AVI)))) {
++		drm_dbg_kms(display->drm,
++			    "HDR10PLUS_VSIF rejected: requires display v9 SYNAq SST, HDR10+ v1, PQ, BT.2020 RGB and free packet slots\n");
++		return -EINVAL;
++	}
++	if (conn_state->hdr10plus_vsif &&
++	    drm_hdr10plus_hdmi_infoframe_pack(conn_state->hdr10plus_vsif->data,
++					       conn_state->hdr10plus_vsif->length,
++					       pipe_config->infoframes.hdr10plus,
++					       sizeof(pipe_config->infoframes.hdr10plus)) < 0)
++		return -EINVAL;
+ 
+ 	/* Hades: the HDR10 depth guard, on the configuration as computed */
+ 	ret = intel_dp_hdr10_guard(intel_dp, pipe_config, conn_state);
+@@ -6188,10 +6236,11 @@
+ 	if (!intel_dp->colorimetry_support)
+ 		return false;
+ 
+-	/* The converter receives BT.2020 in the AVI InfoFrame of this probe. */
+-	if ((crtc_state->infoframes.enable &
++	/* The opt-in probe sends BT.2020 in AVI instead of the normal VSC SDP. */
++	if (to_intel_display(intel_dp)->params.hdr10plus_vsc_probe &&
++	    (crtc_state->infoframes.enable &
+ 	     intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_AVI)) &&
+-	    intel_dp_hdr10plus_vsc_probe_allowed(intel_dp, crtc_state, conn_state))
++	    intel_dp_hdr10plus_converter_route(intel_dp, crtc_state, conn_state))
+ 		return false;
+ 
+ 	if (crtc_state->output_format == INTEL_OUTPUT_FORMAT_YCBCR420)
+@@ -6358,8 +6407,8 @@
+ 	dig_port->write_infoframe(encoder, crtc_state, type, &sdp, len);
+ }
+ 
+-/* Test transport independently of Kodi and preserve the static HDR packet. */
+-static void intel_dp_hdr10plus_vsc_probe(struct intel_encoder *encoder,
++/* Send the submitted HDR10+ payload, or the opt-in probe packet, in VSC. */
++static void intel_dp_hdr10plus_write_vsc(struct intel_encoder *encoder,
+ 				       const struct intel_crtc_state *crtc_state,
+ 				       const struct drm_connector_state *conn_state)
+ {
+@@ -6370,29 +6419,43 @@
+ 		0x8b, 0x84, 0x90, 0x7e, 24, 1, 4, 12, 16, 24, 38, 60, 76, 90,
+ 		[26] = 0x40,
+ 	};
+-	u32 packet[VIDEO_DIP_VSC_DATA_SIZE / sizeof(u32)];
++	u32 packet[VIDEO_DIP_VSC_DATA_SIZE / sizeof(u32)] = {};
+ 	u32 readback[ARRAY_SIZE(packet)] = {};
+ 	u8 *bytes = (u8 *)packet;
+ 	intel_reg_t ctl = HSW_TVIDEO_DIP_CTL(display, crtc_state->cpu_transcoder);
+ 	const u32 vsc = intel_hdmi_infoframe_enable(DP_SDP_VSC);
+ 	const u32 avi = intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_AVI);
+ 
+-	if (!intel_dp_hdr10plus_vsc_probe_allowed(intel_dp, crtc_state, conn_state))
+-		return;
++	if (conn_state->hdr10plus_vsif) {
++		if (!intel_dp_hdr10plus_route(intel_dp, crtc_state, conn_state) ||
++		    (crtc_state->infoframes.enable & vsc)) {
++			drm_dbg_kms(display->drm, "HDR10PLUS_VSIF DP route rejected\n");
++			return;
++		}
++		if (drm_hdr10plus_dp_sdp_pack(&crtc_state->infoframes.hdr10plus[4],
++					       DRM_HDR10PLUS_VSIF_SIZE, bytes,
++					       bytes + 4, sizeof(packet) - 4) < 0)
++			return;
++	} else {
++		if (!display->params.hdr10plus_vsc_probe ||
++		    !intel_dp_hdr10plus_converter_route(intel_dp, crtc_state, conn_state))
++			return;
++	}
+ 
+-	if (crtc_state->infoframes.enable & vsc) {
+-		drm_info(display->drm, "HDR10+ VSC probe skipped: VSC is in use\n");
++	if (!conn_state->hdr10plus_vsif && crtc_state->infoframes.enable & vsc) {
++		drm_dbg_kms(display->drm, "HDR10+ VSC probe skipped: VSC is in use\n");
+ 		return;
+ 	}
+ 
+-	if (drm_hdr10plus_dp_sdp_pack(payload, sizeof(payload), bytes,
++	if (!conn_state->hdr10plus_vsif &&
++	    drm_hdr10plus_dp_sdp_pack(payload, sizeof(payload), bytes,
+ 				     bytes + 4, sizeof(packet) - 4) < 0)
+ 		return;
+ 
+ 	if (crtc_state->infoframes.enable & avi) {
+-		u8 frame[VIDEO_DIP_DATA_SIZE];
+-		u32 sdp[VIDEO_DIP_DATA_SIZE / sizeof(u32)];
+-		u32 avi_back[ARRAY_SIZE(sdp)];
++		u8 frame[VIDEO_DIP_DATA_SIZE] = {};
++		u32 sdp[VIDEO_DIP_DATA_SIZE / sizeof(u32)] = {};
++		u32 avi_back[ARRAY_SIZE(sdp)] = {};
+ 		ssize_t len;
+ 
+ 		len = hdmi_avi_infoframe_pack_only(&crtc_state->infoframes.avi.avi,
+@@ -6402,20 +6465,29 @@
+ 		intel_dp_pcon_dv_sdp(frame, len, (u8 *)sdp);
+ 		hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, sdp,
+ 				    sizeof(sdp));
+-		dig_port->read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI,
+-					 avi_back, sizeof(avi_back));
+-		drm_info(display->drm,
+-			 "HDR10+ VSC probe: BT.2020 AVI VIC %u, header %4ph, colour byte %#x\n",
+-			 crtc_state->infoframes.avi.avi.video_code, avi_back,
+-			 ((u8 *)avi_back)[7]);
++		hsw_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI,
++				   avi_back, sizeof(avi_back));
++		drm_dbg_kms(display->drm,
++			    "HDR10+ DP AVI VIC %u: %s\n",
++			    crtc_state->infoframes.avi.avi.video_code,
++			    memcmp(sdp, avi_back, sizeof(sdp)) ?
++			    "readback mismatch" : "readback matched");
+ 	}
+ 
+ 	intel_de_rmw(display, ctl, VSC_DIP_SW_HEA_DATA, VSC_DIP_SW_HEA_DATA);
+ 	hsw_write_infoframe(encoder, crtc_state, DP_SDP_VSC, packet, sizeof(packet));
+ 	dig_port->read_infoframe(encoder, crtc_state, DP_SDP_VSC, readback, sizeof(readback));
+-	drm_info(display->drm, "HDR10+ VSC probe: %s, header %4ph, PB27 %#x\n",
+-		 memcmp(packet, readback, sizeof(packet)) ? "readback mismatch" : "readback matched",
+-		 readback, ((u8 *)readback)[32]);
++	if (conn_state->hdr10plus_vsif)
++		drm_dbg_kms(display->drm,
++			    "HDR10+ DP SDP: %s, payload %*ph\n",
++			    memcmp(packet, readback, sizeof(packet)) ?
++			    "readback mismatch" : "readback matched",
++			    DRM_HDR10PLUS_VSIF_SIZE, &((u8 *)readback)[6]);
++	else
++		drm_dbg_kms(display->drm, "HDR10+ VSC probe: %s, header %4ph, PB27 %#x\n",
++			    memcmp(packet, readback, sizeof(packet)) ?
++			    "readback mismatch" : "readback matched",
++			    readback, ((u8 *)readback)[32]);
+ }
+ 
+ void intel_dp_set_infoframes(struct intel_encoder *encoder,
+@@ -6445,9 +6517,8 @@
+ 	if (!enable || !crtc_state->has_psr)
+ 		val &= ~VIDEO_DIP_ENABLE_VSC_HSW;
+ 
+-	/* Restore normal VSC programming after a vendor InfoFrame probe. */
+-	if (display->params.hdr10plus_vsc_probe && DISPLAY_VER(display) == 9 &&
+-	    !crtc_state->has_psr)
++	/* Restore normal VSC programming after an HDR10+ vendor SDP. */
++	if (DISPLAY_VER(display) == 9 && !crtc_state->has_psr)
+ 		val &= ~VSC_DIP_SW_HEA_DATA;
+ 
+ 	intel_de_write(display, reg, val);
+@@ -6463,7 +6534,7 @@
+ 
+ 	/* Hades: the AVI and Dolby vendor InfoFrames of the tunnel through a converter */
+ 	intel_dp_pcon_dv_write(encoder, crtc_state);
+-	intel_dp_hdr10plus_vsc_probe(encoder, crtc_state, conn_state);
++	intel_dp_hdr10plus_write_vsc(encoder, crtc_state, conn_state);
+ }
+ 
+ static
+@@ -6660,9 +6731,13 @@
+ 
+ 	dig_port->read_infoframe(encoder, crtc_state, type, &sdp, sizeof(sdp));
+ 
+-	/* The probe uses the VSC buffer for a vendor InfoFrame, with no VSC state. */
+-	if (display->params.hdr10plus_vsc_probe && sdp.sdp_header.HB1 == 0x81 &&
++	/* HDR10+ uses the VSC buffer for its vendor SDP; retain it for fastset comparison. */
++	if (sdp.sdp_header.HB1 == 0x81 &&
+ 	    drm_hdr10plus_vsif_valid(&sdp.db[2], DRM_HDR10PLUS_VSIF_SIZE)) {
++		if (drm_hdr10plus_hdmi_infoframe_pack(&sdp.db[2], DRM_HDR10PLUS_VSIF_SIZE,
++					      crtc_state->infoframes.hdr10plus,
++					      sizeof(crtc_state->infoframes.hdr10plus)) < 0)
++			drm_dbg_kms(display->drm, "Failed to retain HDR10+ DP SDP state\n");
+ 		crtc_state->infoframes.enable &= ~intel_hdmi_infoframe_enable(type);
+ 		return;
+ 	}
+@@ -7325,14 +7400,21 @@
+ 	intel_dp_update_420(intel_dp);
+ 
+ 	/*
+-	 * Hades: what the EDID says of Dolby Vision (drm_dvbridge.h) for the atomic check of the
+-	 * tunnel, and what is behind the port (the display info and the branch device are read now)
++	 * Hades: cache HDR10+ and Dolby Vision declarations from the current EDID.
+ 	 */
+-	if (connector->dv_lab_property) {
++	{
+ 		const struct drm_property_blob *blob = connector->base.edid_blob_ptr;
++		int version = intel_hdr10plus_edid_version(blob ? blob->data : NULL,
++						      blob ? blob->length : 0);
+ 
+-		drm_dvbridge_edid_read(blob ? blob->data : NULL, blob ? blob->length : 0,
+-				       &connector->dv_sink);
++		connector->hdr10plus_sink = version >= 0;
++		connector->hdr10plus_sink_version = version >= 0 ? version : 0;
++		if (connector->dv_lab_property)
++			drm_dvbridge_edid_read(blob ? blob->data : NULL,
++					       blob ? blob->length : 0,
++					       &connector->dv_sink);
++	}
++	if (connector->dv_lab_property) {
+ 		intel_dp_pcon_dv_update(intel_dp, true);
+ 	}
+ 
+@@ -7358,6 +7440,8 @@
+ 
+ 	drm_edid_free(connector->detect_edid);
+ 	connector->detect_edid = NULL;
++	connector->hdr10plus_sink = false;
++	connector->hdr10plus_sink_version = 0;
+ 
+ 	intel_dp->dfp.max_bpc = 0;
+ 	intel_dp->dfp.max_dotclock = 0;
+@@ -8137,6 +8221,10 @@
+ 		intel_attach_dp_colorspace_property(&connector->base);
+ 	}
+ 
++	/* Hades: DP SST HDR10+ over the tested converter route (atomic check narrows use). */
++	if (DISPLAY_VER(display) == 9 && !intel_dp_is_edp(intel_dp))
++		drm_connector_attach_hdr10plus_vsif_property(&connector->base);
++
+ 	/* Hades: the tunnel through the converter of the board, where the port can carry it */
+ 	intel_dp_pcon_dv_add_properties(intel_dp, _connector);
+ 	/* Hades: pcon_hd_audio named where a converter is behind the port (HADES_BOOT_OPTION) */
+--- a/drivers/gpu/drm/i915/display/intel_display.c
++++ b/drivers/gpu/drm/i915/display/intel_display.c
+@@ -5710,11 +5710,22 @@
+ 						   new10, pipe_config->hdmi_vsif_dropped))
+ 			exclude_infoframes |=
+ 				intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_VENDOR);
++
++		/* DP writes AVI and VSC together when HDR10+ takes the VSC slot. */
++		if ((intel_crtc_has_type(current_config, INTEL_OUTPUT_DP) ||
++		     intel_crtc_has_type(pipe_config, INTEL_OUTPUT_DP)) &&
++		    intel_hdr10plus_fastset_vendor(current_config->infoframes.hdr10plus,
++						   pipe_config->infoframes.hdr10plus))
++			exclude_infoframes |=
++				intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_AVI) |
++				intel_hdmi_infoframe_enable(DP_SDP_VSC);
+ 	}
+ 
+ 	PIPE_CONF_CHECK_X_WITH_MASK(infoframes.enable, ~exclude_infoframes);
+ 	PIPE_CONF_CHECK_X(infoframes.gcp);
+-	PIPE_CONF_CHECK_INFOFRAME(avi);
++	if (!fastset || !(exclude_infoframes &
++		  intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_AVI)))
++		PIPE_CONF_CHECK_INFOFRAME(avi);
+ 	PIPE_CONF_CHECK_INFOFRAME(spd);
+ 	/* Hades: a fastset writes the vendor DIP again for HDR10PLUS_VSIF (intel_hdr10plus.h) */
+ 	if (!fastset || !intel_hdr10plus_fastset_vendor(current_config->infoframes.hdr10plus,
+@@ -5734,7 +5745,8 @@
+ 		PIPE_CONF_CHECK_INFOFRAME(drm);
+ 		PIPE_CONF_CHECK_DP_AS_SDP(as_sdp);
+ 	}
+-	PIPE_CONF_CHECK_DP_VSC_SDP(vsc);
++	if (!fastset || !(exclude_infoframes & intel_hdmi_infoframe_enable(DP_SDP_VSC)))
++		PIPE_CONF_CHECK_DP_VSC_SDP(vsc);
+ 
+ 	PIPE_CONF_CHECK_X(sync_mode_slaves_mask);
+ 	PIPE_CONF_CHECK_I(master_transcoder);
