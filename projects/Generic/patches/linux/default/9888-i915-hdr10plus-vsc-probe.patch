@@ -1,0 +1,135 @@
+From 945eafb3207db1f5d2df3a0ed5a974dea5bc67b4 Mon Sep 17 00:00:00 2001
+From: Local build <local@localhost>
+Date: Wed, 23 Dec 2026 10:55:01 +0000
+Subject: [PATCH] drm/i915: probe HDR10+ in the DP VSC buffer
+
+Test whether a version 9 transcoder can send all 33 bytes to a
+Synaptics SYNAq converter while the regular HDR packet stays enabled.
+---
+ .../drm/i915/display/intel_display_params.c   |  4 ++
+ .../drm/i915/display/intel_display_params.h   |  1 +
+ drivers/gpu/drm/i915/display/intel_dp.c       | 60 +++++++++++++++++++
+ 3 files changed, 65 insertions(+)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display_params.c b/drivers/gpu/drm/i915/display/intel_display_params.c
+index 646983f..8949f7a 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_params.c
++++ b/drivers/gpu/drm/i915/display/intel_display_params.c
+@@ -36,6 +36,10 @@ intel_display_param_named_unsafe(dmc_firmware_path, charp, 0400,
+ 	"DMC firmware path to use instead of the default one. "
+ 	"Use /dev/null to disable DMC and runtime PM.");
+ 
++intel_display_param_named(hdr10plus_vsc_probe, bool, 0400,
++	"For display version 9: try one synthetic HDR10+ InfoFrame through the VSC buffer"
++	" on a Synaptics SYNAq converter during HDR playback (default: false)");
++
+ intel_display_param_named(dv_pcon, int, 0400,
+ 	"Standard Dolby Vision through a DisplayPort to HDMI converter, on the board or in an adapter or USB-C hub (display version 11 and later): "
+ 	"-1=the boards and converters where it was seen working, and others where user space asks for it [default], 0=off, 1=every converter "
+diff --git a/drivers/gpu/drm/i915/display/intel_display_params.h b/drivers/gpu/drm/i915/display/intel_display_params.h
+index afd6a74..f8189b3 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_params.h
++++ b/drivers/gpu/drm/i915/display/intel_display_params.h
+@@ -24,6 +24,7 @@ struct drm_printer;
+  */
+ #define INTEL_DISPLAY_PARAMS_FOR_EACH(param) \
+ 	param(bool, enable_dv_lab, true, 0) \
++	param(bool, hdr10plus_vsc_probe, false, 0400) \
+ 	param(int, dv_pcon, -1, 0400) \
+ 	param(bool, pcon_hd_audio, false, 0400) \
+ 	param(bool, hdmi_hdr_gmp, false, 0400) \
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index dd10ac3..497846a 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -6292,6 +6292,53 @@ static void intel_write_dp_sdp(struct intel_encoder *encoder,
+ 	dig_port->write_infoframe(encoder, crtc_state, type, &sdp, len);
+ }
+ 
++/* Test transport independently of Kodi and preserve the static HDR packet. */
++static void intel_dp_hdr10plus_vsc_probe(struct intel_encoder *encoder,
++				       const struct intel_crtc_state *crtc_state,
++				       const struct drm_connector_state *conn_state)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct intel_digital_port *dig_port = enc_to_dig_port(encoder);
++	struct intel_dp *intel_dp = &dig_port->dp;
++	const struct drm_dp_dpcd_ident *id = &intel_dp->desc.ident;
++	static const u8 oui[] = { 0x90, 0xcc, 0x24 };
++	static const u8 payload[DRM_HDR10PLUS_VSIF_SIZE] = {
++		0x8b, 0x84, 0x90, 0x7e, 24, 1, 4, 12, 16, 24, 38, 60, 76, 90,
++		[26] = 0x40,
++	};
++	u32 packet[VIDEO_DIP_VSC_DATA_SIZE / sizeof(u32)];
++	u32 readback[ARRAY_SIZE(packet)] = {};
++	u8 *bytes = (u8 *)packet;
++	intel_reg_t ctl = HSW_TVIDEO_DIP_CTL(display, crtc_state->cpu_transcoder);
++	const u32 vsc = intel_hdmi_infoframe_enable(DP_SDP_VSC);
++	const u32 hdr = intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA);
++
++	if (!display->params.hdr10plus_vsc_probe || DISPLAY_VER(display) != 9 ||
++	    !intel_crtc_has_type(crtc_state, INTEL_OUTPUT_DP) ||
++	    intel_crtc_has_type(crtc_state, INTEL_OUTPUT_DP_MST) ||
++	    memcmp(id->oui, oui, sizeof(oui)) ||
++	    memcmp(id->device_id, "SYNAq", sizeof(id->device_id)) ||
++	    !conn_state || !intel_dp_in_hdr_mode(conn_state) ||
++	    !(crtc_state->infoframes.enable & hdr))
++		return;
++
++	if (crtc_state->infoframes.enable & vsc) {
++		drm_info(display->drm, "HDR10+ VSC probe skipped: VSC is in use\n");
++		return;
++	}
++
++	if (drm_hdr10plus_dp_sdp_pack(payload, sizeof(payload), bytes,
++				     bytes + 4, sizeof(packet) - 4) < 0)
++		return;
++
++	intel_de_rmw(display, ctl, VSC_DIP_SW_HEA_DATA, VSC_DIP_SW_HEA_DATA);
++	hsw_write_infoframe(encoder, crtc_state, DP_SDP_VSC, packet, sizeof(packet));
++	dig_port->read_infoframe(encoder, crtc_state, DP_SDP_VSC, readback, sizeof(readback));
++	drm_info(display->drm, "HDR10+ VSC probe: %s, header %4ph, PB27 %#x\n",
++		 memcmp(packet, readback, sizeof(packet)) ? "readback mismatch" : "readback matched",
++		 readback, ((u8 *)readback)[32]);
++}
++
+ void intel_dp_set_infoframes(struct intel_encoder *encoder,
+ 			     bool enable,
+ 			     const struct intel_crtc_state *crtc_state,
+@@ -6319,6 +6366,11 @@ void intel_dp_set_infoframes(struct intel_encoder *encoder,
+ 	if (!enable || !crtc_state->has_psr)
+ 		val &= ~VIDEO_DIP_ENABLE_VSC_HSW;
+ 
++	/* Restore normal VSC programming after a vendor InfoFrame probe. */
++	if (display->params.hdr10plus_vsc_probe && DISPLAY_VER(display) == 9 &&
++	    !crtc_state->has_psr)
++		val &= ~VSC_DIP_SW_HEA_DATA;
++
+ 	intel_de_write(display, reg, val);
+ 	intel_de_posting_read(display, reg);
+ 
+@@ -6332,6 +6384,7 @@ void intel_dp_set_infoframes(struct intel_encoder *encoder,
+ 
+ 	/* Hades: the AVI and Dolby vendor InfoFrames of the tunnel through a converter */
+ 	intel_dp_pcon_dv_write(encoder, crtc_state);
++	intel_dp_hdr10plus_vsc_probe(encoder, crtc_state, conn_state);
+ }
+ 
+ static
+@@ -6528,6 +6581,13 @@ static void intel_read_dp_vsc_sdp(struct intel_encoder *encoder,
+ 
+ 	dig_port->read_infoframe(encoder, crtc_state, type, &sdp, sizeof(sdp));
+ 
++	/* The probe uses the VSC buffer for a vendor InfoFrame, with no VSC state. */
++	if (display->params.hdr10plus_vsc_probe && sdp.sdp_header.HB1 == 0x81 &&
++	    drm_hdr10plus_vsif_valid(&sdp.db[2], DRM_HDR10PLUS_VSIF_SIZE)) {
++		crtc_state->infoframes.enable &= ~intel_hdmi_infoframe_enable(type);
++		return;
++	}
++
+ 	ret = intel_dp_vsc_sdp_unpack(vsc, &sdp, sizeof(sdp));
+ 
+ 	if (ret)
+-- 
+2.43.0
+
