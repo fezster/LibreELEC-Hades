@@ -1,9 +1,10 @@
 Subject: [PATCH] drm/i915: send HDR10+ over the tested DP converter route
 
 Expose HDR10PLUS_VSIF on external DisplayPort connectors and accept the blob
-only for the verified display version 9 SYNAq SST, HDR10+ v1, CTA VIC 93,
-PQ and BT.2020 RGB route. Pack the submitted payload into the VSC SDP while
-keeping AVI and static HDR metadata in their independent slots.
+only for the verified display version 9 SYNAq SST, HDR10+ v1, PQ and
+BT.2020 RGB route. Pack the submitted payload into the VSC SDP while
+keeping AVI and static HDR metadata in their independent slots. Allow
+the AVI InfoFrame to carry VIC 0 for modes without a CTA VIC.
 
 Allow payload changes and removal as fastsets. Compare the packet state on
 readback and update AVI/VSC together so clearing HDR10+ restores normal VSC
@@ -65,7 +66,7 @@ colour signaling.
 +	       conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB &&
 +	       crtc_state->output_format == INTEL_OUTPUT_FORMAT_RGB &&
 +	       crtc_state->sink_format == INTEL_OUTPUT_FORMAT_RGB &&
-+	       crtc_state->pipe_bpp >= 30 && drm_match_cea_mode(mode) == 93 &&
++	       crtc_state->pipe_bpp >= 30 &&
 +	       !(mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_3D_MASK)) &&
 +	       !crtc_state->has_psr && !intel_crtc_has_type(crtc_state, INTEL_OUTPUT_DP_MST) &&
 +	       !to_intel_digital_connector_state(conn_state)->dv_lab_standard;
@@ -77,7 +78,7 @@ colour signaling.
  					  struct intel_crtc_state *crtc_state,
  					  const struct drm_connector_state *conn_state)
  {
-@@ -4306,7 +4336,9 @@
+@@ -4306,12 +4336,14 @@
  	struct hdmi_avi_infoframe avi;
  	u8 vic = drm_match_cea_mode(mode);
  
@@ -88,6 +89,12 @@ colour signaling.
  	    !(crtc_state->infoframes.enable & vsc) || crtc_state->has_psr ||
  	    conn_state->colorspace != DRM_MODE_COLORIMETRY_BT2020_RGB ||
  	    crtc_state->output_format != INTEL_OUTPUT_FORMAT_RGB ||
+ 	    crtc_state->sink_format != INTEL_OUTPUT_FORMAT_RGB ||
+-	    crtc_state->pipe_bpp < 30 || !vic ||
++	    crtc_state->pipe_bpp < 30 ||
+ 	    mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_3D_MASK))
+ 		return;
+ 
 @@ -4601,7 +4633,23 @@
  	if (ret)
  		return ret;
