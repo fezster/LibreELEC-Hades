@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HDR10+ over DisplayPort to HDMI</title>
+<style>
+:root{--bg:#f5f8fa;--fg:#14232e;--line:#8a9aa6;--n:#e3e9ed;--h:#bfe8df;--c:#ffe0a3}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101a22;--fg:#e8eff3;--line:#6d808e;--n:#263641;--h:#14574c;--c:#6e4e0c}}
+body{background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,sans-serif;max-width:48rem;margin:auto;padding:2rem 1rem}
+h1,h2{line-height:1.25}h2{margin-top:2.5rem;border-bottom:2px solid var(--line)}
+table{border-collapse:collapse;width:100%;margin:1rem 0}td,th{border:1px solid var(--line);padding:.45rem;text-align:left}
+figure{margin:1rem 0;overflow-x:auto}svg{width:100%;min-width:34rem;font-size:14px}text{fill:var(--fg);text-anchor:middle}rect{stroke:var(--line)}.n{fill:var(--n)}.h{fill:var(--h)}.c{fill:var(--c)}.line{stroke:var(--fg);stroke-width:2}
+</style>
+</head>
+<body>
+<h1>Getting HDR10+ from DisplayPort to HDMI on Intel display 9</h1>
+
+<h2>The basics</h2>
+<p>Video travels with metadata that tells the display how to interpret it. HDMI carries this metadata in InfoFrames, including AVI (colour and video format), static HDR (mastering and luminance information), and dynamic HDR such as HDR10+. Dolby Vision has its own signaling and metadata path.</p>
+<p>DisplayPort carries metadata in Secondary Data Packets (SDPs). For this route, the Intel GPU sends the packets over DP and the active DP-to-HDMI converter translates them into HDMI signaling for the TV. The GPU programs packet data into hardware DIP buffers.</p>
+<table><thead><tr><th>Intel packet buffer</th><th>Capacity</th><th>Usual purpose</th></tr></thead><tbody>
+<tr><td>GMP</td><td>36 bytes</td><td>Gamut metadata; used by this i915 generation for static HDR metadata</td></tr>
+<tr><td>VSC</td><td>36 bytes</td><td>DP color description</td></tr>
+<tr><td>AVI</td><td>32 bytes</td><td>AVI information</td></tr>
+</tbody></table>
+<p>These are hardware buffer capacities, not the size of the metadata payload itself.</p>
+
+<h2>What the other packet slots do</h2>
+<p>The names below are i915's transmitter packet types. They describe hardware programming paths, not a universal one-slot-per-HDMI-or-DP-packet rule. The exact buffers and packet types available depend on the display generation and whether the link is HDMI or DisplayPort.</p>
+<table><thead><tr><th>Slot/type</th><th>Typical role</th><th>Notes for this machine and route</th></tr></thead><tbody>
+<tr><td>AVI (32-byte buffer)</td><td>HDMI AVI InfoFrame: video format, aspect ratio, colorimetry, range and related picture signaling</td><td>The patch puts BT.2020 RGB signaling here while VSC carries HDR10+.</td></tr>
+<tr><td>GMP (36-byte buffer)</td><td>Gamut metadata packet / DP SDP</td><td>On display version 9, i915 uses this path for static HDR metadata. It remains available while HDR10+ uses VSC.</td></tr>
+<tr><td>VSC (36-byte buffer)</td><td>DP VSC SDP: pixel encoding and colorimetry; also supports DP-specific signaling variants, including PSR-related and stereo/3D information</td><td>Normally carries the DP color description. The HDR10+ patch temporarily uses its buffer for the HDR10+ SDP and relocates BT.2020 RGB signaling to AVI.</td></tr>
+<tr><td>VS (32-byte buffer)</td><td>HDMI Vendor Specific InfoFrame</td><td>Used for vendor-defined HDMI signaling such as HDMI-side Dolby Vision or HDR10+. For this active DP converter path, i915 programs DP packets and the converter translates them; do not assume the HDMI VS slot is the buffer used by the patch.</td></tr>
+<tr><td>SPD (32-byte buffer)</td><td>HDMI Source Product Description InfoFrame</td><td>Identifies the source/vendor/product. It is separate from HDR metadata.</td></tr>
+<tr><td>GCP</td><td>HDMI General Control Packet</td><td>Carries control information such as color depth and AV mute. It is a control packet, not a descriptive metadata InfoFrame.</td></tr>
+<tr><td>PPS (132-byte buffer when supported)</td><td>DP DSC Picture Parameter Set SDP</td><td>Carries DSC compression parameters. This larger packet type is supported only on suitable newer display engines; it is not part of this Kaby Lake HDR10+ route.</td></tr>
+</tbody></table>
+<p>Audio packets use separate audio packet programming and are not entries in this video DIP slot list.</p>
+<p>For the register names and buffer sizes, see the <a href="https://kiwitree.net/~lina/intel-gfx-docs/prm/kbl/intel-gfx-prm-osrc-kbl-vol12-display.pdf#page=190">Kaby Lake display programming manual, VIDEO_DIP sections</a>. For the matching Linux v7.4-rc7 implementation, see the <a href="https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/gpu/drm/i915/display/intel_display_regs.h">i915 register definitions</a>, <a href="https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/gpu/drm/i915/display/intel_hdmi.c">HDMI packet handling</a>, <a href="https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/gpu/drm/i915/display/intel_dp.c">DisplayPort packet handling</a>, and <a href="https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/gpu/drm/i915/display/intel_dip.h">DIP helper declarations</a>. The local Hades HDR10+ behavior is in <a href="../projects/Generic/patches/linux/7.4-rc7/0002-i915-hdr10plus-vsif-over-tested-dp-converter.patch">the display-version-9 patch</a>.</p>
+
+<h2>What each label carries</h2>
+<p>These are the HDMI metadata payloads before DisplayPort wraps the HDR10+ data. The field names below are a high-level guide, not a substitute for the relevant specifications.</p>
+<table><thead><tr><th>Label</th><th>Payload</th><th>What it describes</th></tr></thead><tbody>
+<tr><td>Static HDR (HDR Static Metadata InfoFrame)</td><td>26 bytes</td><td>EOTF, mastering display primaries and white point, mastering luminance, and content light levels when supplied</td></tr>
+<tr><td>HDR10+ VSIF</td><td>27 bytes</td><td>HDR10+ identifier and application metadata, including per-scene tone-mapping information</td></tr>
+<tr><td>Dolby Vision vendor signaling</td><td>Varies by mode</td><td>Dolby Vision mode signaling; standard TV-led DV carries dynamic metadata in the video stream, while LLDV uses a different path</td></tr>
+</tbody></table>
+<p>The HDR10+ payload includes a three-byte HDMI vendor OUI. The patch checks its expected payload size and OUI, then the HDR10+ version/profile signaling needed by this route; it does not validate every metadata field.</p>
+<figure><svg viewBox="0 0 680 190" role="img" aria-label="Comparison of static HDR, HDR10+, and Dolby Vision metadata roles and payload sizes">
+<text x="125" y="22">Static HDR</text><text x="340" y="22">HDR10+</text><text x="555" y="22">Dolby Vision</text>
+<rect class="n" x="20" y="38" width="210" height="120" rx="6"/><text x="125" y="64">26-byte payload</text><text x="125" y="88">EOTF and mastering</text><text x="125" y="108">display information</text><text x="125" y="132">Content light levels</text>
+<rect class="h" x="235" y="38" width="210" height="120" rx="6"/><text x="340" y="64">27-byte payload</text><text x="340" y="88">Vendor identifier</text><text x="340" y="108">and application</text><text x="340" y="132">dynamic metadata</text>
+<rect class="c" x="450" y="38" width="210" height="120" rx="6"/><text x="555" y="64">Signaling varies</text><text x="555" y="88">by output mode</text><text x="555" y="108">TV-led metadata usually</text><text x="555" y="132">travels in the video</text>
+<text x="340" y="181">High-level roles only; formats do not share a common field layout</text>
+</svg></figure>
+
+<h2>HDR10+ packet size over DP</h2>
+<figure><svg viewBox="0 0 680 150" role="img" aria-label="HDR10+ DP SDP consists of a four-byte header, two data-prefix bytes, and a 27-byte payload, for 33 meaningful bytes in a 36-byte buffer">
+<rect class="n" x="20" y="35" width="120" height="60" rx="6"/><text x="80" y="60">SDP header</text><text x="80" y="82">4 bytes</text>
+<rect class="c" x="150" y="35" width="150" height="60" rx="6"/><text x="225" y="60">Version + length</text><text x="225" y="82">2 bytes</text>
+<rect class="h" x="310" y="35" width="230" height="60" rx="6"/><text x="425" y="60">HDR10+ VSIF payload</text><text x="425" y="82">27 bytes</text>
+<rect class="n" x="550" y="35" width="110" height="60" rx="6"/><text x="605" y="60">Padding</text><text x="605" y="82">3 bytes</text>
+<text x="340" y="130">36-byte VSC buffer total; 33 bytes carry SDP header and data</text>
+</svg></figure>
+<p>For DisplayPort, the driver places the 27-byte HDR10+ payload in an SDP with a four-byte SDP header and two data-prefix bytes. That makes 33 meaningful bytes in total; the VSC buffer has room for 36 bytes. The two data-prefix bytes carry the SDP version and payload length, leaving three padding bytes in the buffer.</p>
+<p>This is six bytes more than the 27-byte payload: four SDP header bytes plus two data-prefix bytes. It is not six bytes of extra HDR10+ metadata. This HDR10+ driver change does not convert Dolby Vision metadata into HDR10+.</p>
+
+<h2>What the code change does</h2>
+<p>The ordinary DP VSC packet carries color information, but its 36-byte buffer is also used for the HDR10+ SDP on this route. While HDR10+ is active, the patch puts BT.2020 RGB color signaling into the AVI InfoFrame, sends the HDR10+ payload through VSC, and leaves static HDR metadata in GMP. When HDR10+ stops, normal VSC color signaling can resume.</p>
+<table><thead><tr><th>Packet buffer</th><th>Normal HDR10 route</th><th>HDR10+ route</th></tr></thead><tbody>
+<tr><td>MSA color selection</td><td>Colorimetry can come from VSC</td><td>The VSC color selection is cleared when PSR is inactive</td></tr>
+<tr><td>AVI</td><td>Normal AVI data</td><td>AVI carries BT.2020 RGB signaling</td></tr>
+<tr><td>GMP</td><td>Static HDR metadata</td><td>Static HDR metadata remains in place</td></tr>
+<tr><td>VSC</td><td>DP color description</td><td>HDR10+ SDP</td></tr>
+</tbody></table>
+<figure><svg viewBox="0 0 680 220" role="img" aria-label="Comparison of MSA, AVI, GMP, and VSC packet use on normal HDR and HDR10+ routes; BT.2020 color signaling moves from VSC to AVI">
+<defs><marker id="move-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--fg)"/></marker></defs>
+<text x="210" y="22">Normal HDR output</text><text x="520" y="22">HDR10+ route</text>
+<text x="55" y="56">MSA</text><rect class="n" x="100" y="34" width="220" height="38" rx="6"/><text x="210" y="58">Color can come from VSC</text><rect class="h" x="410" y="34" width="220" height="38" rx="6"/><text x="520" y="58">Clear VSC color selection*</text>
+<text x="55" y="104">AVI</text><rect class="n" x="100" y="82" width="220" height="38" rx="6"/><text x="210" y="106">Normal AVI information</text><rect class="c" x="410" y="82" width="220" height="38" rx="6"/><text x="520" y="106">BT.2020 RGB</text>
+<text x="55" y="152">GMP</text><rect class="n" x="100" y="130" width="220" height="38" rx="6"/><text x="210" y="154">Static HDR</text><rect class="n" x="410" y="130" width="220" height="38" rx="6"/><text x="520" y="154">Static HDR remains</text>
+<text x="55" y="200">VSC</text><rect class="c" x="100" y="178" width="220" height="34" rx="6"/><text x="210" y="200">Color description</text><rect class="h" x="410" y="178" width="220" height="34" rx="6"/><text x="520" y="200">HDR10+ SDP</text>
+<path d="M322 190 C355 170 377 135 408 112" class="line" fill="none" marker-end="url(#move-arrow)"/><rect class="n" x="322" y="139" width="104" height="24" rx="4"/><text x="374" y="156">BT.2020 moves</text>
+</svg></figure>
+<p>*The current patch clears the VSC color selection on display version 9 when PSR is inactive.</p>
+<p>The kernel sends the HDR10+ payload provided by the display pipeline. Playback software must provide that payload; the kernel patch alone does not make HDR10+ from a Dolby Vision source. Whether a particular file is output as HDR10+ depends on the source metadata and the playback/display pipeline's decisions.</p>
+
+<h2>Conditions checked by the patch</h2>
+<p>This is a deliberately narrow route. The atomic check accepts the HDR10+ property only when the route is an external SST DisplayPort connection on Intel display version 9 and the converter reports the expected Synaptics identity (<code>OUI 90:CC:24</code>, device ID <code>SYNAq</code>). It also requires the sink to advertise HDR10+ version 1, PQ signaling, BT.2020 RGB, RGB output and sink formats, at least 30 bits per pixel (10 bits per component), and available packet slots. Interlaced and 3D modes, PSR, MST, and the standard Dolby Vision laboratory mode are excluded.</p>
+<p>Those checks describe this patch, not a general guarantee for all DP-to-HDMI adapters. The tested setup used a Cable Matters DP-to-HDMI adapter whose DP side reports the expected converter identity and an HDR10+ capable display. Another adapter must be checked for the same identity and behavior.</p>
+
+<h2>Driver programming and verification</h2>
+<p>The driver computes the AVI and HDR10+ packet state, writes the relevant hardware buffers, and reads back the programmed packet state for fastset handling and debug logging. Programming/readback confirms what the driver placed in its packet buffers; it does not by itself prove that the converter translated the packet correctly or that the TV accepted it. The TV's HDR10+ indicator is useful end-to-end confirmation.</p>
+<p>The order in which the driver writes MSA, GMP, AVI, and VSC is an implementation detail. It is not necessarily the order the packets appear on the cable. The hardware retransmits enabled packet data as required until it is updated or disabled.</p>
+
+<h2>MSA color selection</h2>
+<p>The MSA is the DisplayPort Main Stream Attribute data. One field can tell a receiver to take colorimetry from the VSC SDP. In the current patch, display version 9 clears that selection when PSR is not active, including for the HDR10+ route. This corrects the earlier probe-only behavior described in older notes. It is a code-level change; this review did not build or test it.</p>
+</body>
+</html>
