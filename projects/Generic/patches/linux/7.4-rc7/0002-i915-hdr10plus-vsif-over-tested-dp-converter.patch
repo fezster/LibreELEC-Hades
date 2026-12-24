@@ -120,18 +120,19 @@ colour signaling.
  
  	/* Hades: the HDR10 depth guard, on the configuration as computed */
  	ret = intel_dp_hdr10_guard(intel_dp, pipe_config, conn_state);
-@@ -6188,10 +6236,11 @@
+@@ -6188,10 +6236,12 @@
  	if (!intel_dp->colorimetry_support)
  		return false;
  
 -	/* The converter receives BT.2020 in the AVI InfoFrame of this probe. */
++	/* The converter receives BT.2020 in AVI for HDR10+ routes. */
 -	if ((crtc_state->infoframes.enable &
-+	/* The opt-in probe sends BT.2020 in AVI instead of the normal VSC SDP. */
-+	if (to_intel_display(intel_dp)->params.hdr10plus_vsc_probe &&
-+	    (crtc_state->infoframes.enable &
++	if ((crtc_state->infoframes.enable &
  	     intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_AVI)) &&
 -	    intel_dp_hdr10plus_vsc_probe_allowed(intel_dp, crtc_state, conn_state))
-+	    intel_dp_hdr10plus_converter_route(intel_dp, crtc_state, conn_state))
++	    (intel_dp_hdr10plus_route(intel_dp, crtc_state, conn_state) ||
++	     (to_intel_display(intel_dp)->params.hdr10plus_vsc_probe &&
++	      intel_dp_hdr10plus_converter_route(intel_dp, crtc_state, conn_state))))
  		return false;
  
  	if (crtc_state->output_format == INTEL_OUTPUT_FORMAT_YCBCR420)
